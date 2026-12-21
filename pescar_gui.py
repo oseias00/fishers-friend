@@ -19,11 +19,19 @@ PALAVRAS_TURBO, PALAVRAS_TURBO_FIM = ["maré turbo"], ["acabou"]
 PALAVRAS_VENDA, PALAVRAS_VENDA_FIM = ["venda turbinada pelos"], ["acabou", "terminou", "encerrou"]
 PALAVRAS_MOCHILA = ["mochila", "cheia"]
 PALAVRAS_TORNEIO = ["torneio"]
+PALAVRAS_TORNEIO_IGNORAR = ["nenhum", "nenhuma", "não", "nao ", "inexist"]   # respostas tipo "nenhum torneio aberto"
 PALAVRAS_TORNEIO_FIM = ["acabou", "terminou", "encerrou", "venceu", "vencedor", "ganhou", "campeão", "resultado"]
 DURACAO_TURBO, FATOR_TURBO = 600, 0.5
 PALAVRAS_EXPEDICAO_FIM = []   # opcional: palavras da msg que encerra a expedição (precisa te citar)
 CD = {"frota": 120, "reset": 15, "turbo": 60, "venda": 120, "mochila": 60,
-      "torneio": 120, "aceite": 30, "duelo": 15}
+      "torneio": 120, "aceite": 30, "duelo": 15, "compra": 600}
+PALAVRAS_DESCONTO = ["desconto na loja pelos"]
+PALAVRAS_INVASAO = ["invasão pirata", "pesque", "afugentar"]   # "Invasão Pirata! Pesque Raro pra afugentar..."
+PALAVRAS_QTD_INVALIDA = ["quantidade inválida", "quantidade invalida"]
+# Ordem em que a mochila cheia vende. Se uma etapa responder "quantidade inválida", passa pra próxima.
+# Depois de comum > incomum > raro, tenta comum e incomum de novo; o último recurso é "todos".
+ETAPAS_VENDA = ["comum", "incomum", "raro", "comum", "incomum", "todos"]
+JANELA_VENDA = 40                             # s: tempo para o "quantidade inválida" valer como resposta à venda
 
 # ---------- Login oficial da Twitch ----------
 # Cole aqui o Client ID do seu app (dev.twitch.tv/console, tipo de cliente: Public)
@@ -39,18 +47,19 @@ CFG = {
     "nick": "", "access_token": "", "refresh_token": "", "canal": "", "bot": "twishgamebot",
     "vara": "Vara abissal", "personalizado": False, "segundos": 240, "intervalo": 240,
     "debug": True,
+    "comprar_desconto": False, "item_compra": "", "qtd_compra": "1",
     # valores fixos, só no código:
     "msg_vender": "$vender todos", "exp_seg": 1800,
-    "eventos_reset": "sorte rara pelos, rede coletiva pelos, garrafa ao mar, concurso menor peixe, "
+    "eventos_reset": "sorte rara pelos, rede coletiva pelos, garrafa ao mar, concurso do menor peixe pelos, "
                      "peso pesado pelos, xp em dobro, cardume passageiro",
 }
 FUNCOES = {   # chave: (texto na interface, ligado por padrão)
-    "pescar": ("Pescar automático", True),
-    "frota": ("Embarcar em frotas", True),
+    "pescar": ("Pescar auto", True),
+    "frota": ("Frotas", True),
     "venda": ("Venda turbinada", True),
     "mochila": ("Mochila cheia", True),
-    "torneio": ("Entrar em torneios", True),
-    "duelo": ("Aceitar duelos", True),
+    "torneio": ("Torneios", True),
+    "duelo": ("Duelos", True),
 }
 # "reset" e "turbo" não são mais opções: ficam sempre ativos.
 # Estão em FIXAS só para ignorar valores antigos que ainda existam no config.json salvo.
@@ -145,6 +154,24 @@ class LoginThread(threading.Thread):
             self.q.put(("login_erro", "O tempo para autorizar acabou. Tente de novo."))
 
 # ---------- Detectores ----------
+def eh_desconto(a, x):
+    t = x.lower()
+    return do_bot(a) and tudo(t, PALAVRAS_DESCONTO) and "acabou" not in t
+
+def msg_compra():
+    """Monta '$comprar item qtd' a partir do que foi digitado na interface (None se não houver item)."""
+    item = re.sub(r"[\x00-\x1f\x7f]", "", str(CFG.get("item_compra", ""))).strip()[:60]
+    if not item: return None
+    try: qtd = max(1, min(999, int(str(CFG.get("qtd_compra", "1")).strip())))
+    except ValueError: qtd = 1
+    return f"$comprar {item} {qtd}"
+
+def eh_invasao(a, x): return do_bot(a) and tudo(x.lower(), PALAVRAS_INVASAO)
+
+def eh_qtd_invalida(a, x):
+    t = x.lower()
+    return do_bot(a) and algum(t, PALAVRAS_QTD_INVALIDA) and menciona_voce(t)
+
 def menciona_voce(t):
     return re.search(rf"(?<![a-z0-9_]){re.escape(CFG['nick'].lower())}(?![a-z0-9_])", t) is not None
 
@@ -164,11 +191,18 @@ def eh_fim_expedicao(a, x):
 
 def eh_frota(a, x): return do_bot(a) and tudo(x.lower(), PALAVRAS_FROTA)
 
+def marca_outra_pessoa(t):
+    """True se a mensagem marca (@) alguém que não seja você nem o bot."""
+    eu, bot = CFG["nick"].lower(), CFG["bot"].strip().lower()
+    return any(m not in (eu, bot) for m in re.findall(r"@([a-z0-9_]+)", t))
+
 def eh_reset(a, x):
     if not do_bot(a): return False
     t = x.lower()
     if algum(t, PALAVRAS_ZARPOU): return menciona_voce(t)
-    if algum(t, PALAVRAS_RESETADO): return True
+    if algum(t, PALAVRAS_RESETADO):
+        # reset de outra pessoa (ex.: doação) não vale pra mim; marcando só a mim, ou ninguém, vale
+        return menciona_voce(t) or not marca_outra_pessoa(t)
     if "evento especial" in t and "acabou" not in t:
         eventos = [e.strip().lower() for e in CFG["eventos_reset"].split(",") if e.strip()]
         return algum(t, eventos)
@@ -193,7 +227,7 @@ def eh_mochila(a, x):
 def eh_torneio(a, x):
     t = x.lower()
     return (a == CFG["bot"].strip().lower() and tudo(t, PALAVRAS_TORNEIO)
-            and not algum(t, PALAVRAS_TORNEIO_FIM))
+            and not algum(t, PALAVRAS_TORNEIO_FIM) and not algum(t, PALAVRAS_TORNEIO_IGNORAR))
 
 def eh_desafio(a, x):
     t = x.lower()
@@ -219,8 +253,16 @@ def parse_privmsg(linha):
 # ---------- Lógica ----------
 def novo_estado():
     e = {k: 0 for k in CD}
-    e.update(proximo_pescar=time.time() + 5, fim_turbo=0, expedicao_ate=0)
+    e.update(proximo_pescar=time.time() + 5, fim_turbo=0, expedicao_ate=0, venda_pendente=0,
+             venda_nivel=0, venda_t=0, pescar_apos=0)
     return e
+
+def vender_nivel(est, env, nivel):
+    """Vende por raridade ($vender comum/incomum/raro/todos) e agenda o $pescar ~2s depois."""
+    env(f"$vender {ETAPAS_VENDA[nivel]}")
+    est["venda_nivel"], est["venda_t"] = nivel, time.time()
+    est["pescar_apos"] = time.time() + random.uniform(1.5, 2.5)
+    est["proximo_pescar"] = max(est["proximo_pescar"], est["pescar_apos"] + 30)   # o timer não atravessa
 
 def tratar(est, autor, texto, env, esperar, log):
     if autor == CFG["nick"].lower(): return
@@ -232,6 +274,11 @@ def tratar(est, autor, texto, env, esperar, log):
     # Diagnóstico: zarpou que não te cita
     if do_bot(autor) and algum(texto.lower(), PALAVRAS_ZARPOU) and not menciona_voce(texto.lower()):
         log(f"Zarpou ignorado: não achei '{CFG['nick']}' na mensagem.")
+
+    # Diagnóstico: mensagem de torneio que não foi tratada como abertura
+    if (autor == CFG["bot"].strip().lower() and tudo(texto.lower(), PALAVRAS_TORNEIO)
+            and not eh_torneio(autor, texto)):
+        log("Torneio: mensagem ignorada (não parece abertura): " + texto[:90])
 
     # Expedição: o turbo não vale para quem está nela
     if eh_zarpou_voce(autor, texto):
@@ -245,11 +292,25 @@ def tratar(est, autor, texto, env, esperar, log):
 
     if eh_fim_turbo(autor, texto):
         est["fim_turbo"] = 0
+    elif eh_qtd_invalida(autor, texto):
+        # resposta do bot a um $vender sem nada daquela raridade: sobe para a próxima
+        if est["venda_t"] and agora - est["venda_t"] <= JANELA_VENDA:
+            nivel = est["venda_nivel"] + 1
+            if nivel < len(ETAPAS_VENDA):
+                if ETAPAS_VENDA[nivel] == "todos":
+                    log("Sem comuns, incomuns nem raros pra vender: usando '$vender todos' como último recurso.")
+                else:
+                    log(f"Nada '{ETAPAS_VENDA[nivel - 1]}' pra vender. Tentando '{ETAPAS_VENDA[nivel]}'...")
+                d(1, 2.5); vender_nivel(est, env, nivel)
+            else:
+                log("Mochila cheia e não consegui vender nada, nem com '$vender todos'. Confira o inventário.")
+                est["venda_t"] = est["pescar_apos"] = 0
+                est["mochila"] = time.time() + 540   # espera ~10 min antes de tentar de novo
     elif CFG["mochila"] and eh_mochila(autor, texto):
         if ok("mochila"):
-            log("Mochila cheia! Vendendo e pescando...")
-            d(1.5, 4); env(CFG["msg_vender"]); d(2.5, 4); env(MSG_PESCAR)
-            est["mochila"] = est["venda"] = time.time(); agendar()
+            log("Mochila cheia! Vendendo os peixes comuns...")
+            d(1.5, 4); vender_nivel(est, env, 0)
+            est["mochila"] = time.time()
     elif CFG["duelo"] and eh_desafio(autor, texto):
         if ok("aceite"):
             log("Desafio de duelo! Aceitando...")
@@ -259,37 +320,72 @@ def tratar(est, autor, texto, env, esperar, log):
             log("Duelo confirmado! Pescando...")
             d(1, 2.5); env(MSG_PESCAR); est["duelo"] = est["reset"] = time.time(); agendar()
     elif CFG["torneio"] and eh_torneio(autor, texto):
-        if ok("torneio"):
+        if em_expedicao:
+            log("Torneio aberto, mas você está em expedição: não vou entrar.")
+        elif ok("torneio"):
             log("Torneio aberto! Entrando...")
             d(1.5, 4); env(MSG_ENTRAR); d(2.5, 4); env(MSG_PESCAR)
             est["torneio"] = time.time(); agendar()
     elif CFG["venda"] and eh_venda(autor, texto):
         if ok("venda"):
-            log("Venda turbinada! Vendendo tudo...")
-            d(1.5, 4); env(CFG["msg_vender"]); est["venda"] = time.time()
+            # agenda a venda (sem travar o programa): sai num momento aleatório de até 4 min
+            espera = random.uniform(1.5, 240)
+            est["venda_pendente"] = time.time() + espera
+            est["venda"] = time.time()
+            log(f"Venda turbinada! Vou vender daqui a {int(espera)}s.")
     elif eh_turbo(autor, texto):
-        if em_expedicao:
-            log("Maré turbo ignorada: você está em expedição.")
-        elif ok("turbo"):
-            log("Maré turbo! Cooldown pela metade por 10 min.")
-            est["fim_turbo"] = est["turbo"] = time.time()
-            est["fim_turbo"] += DURACAO_TURBO
+        if ok("turbo"):
+            est["turbo"] = time.time()
+            if em_expedicao:
+                # em expedição o turbo não reduz o cooldown, mas o reset da pesca vale
+                log("Maré turbo em expedição: sem cooldown reduzido, mas o cooldown foi resetado. Pescando...")
+                est["fim_turbo"] = 0
+            else:
+                log("Maré turbo! Cooldown pela metade por 10 min.")
+                est["fim_turbo"] = time.time() + DURACAO_TURBO
             d(1.5, 4); env(MSG_PESCAR); est["reset"] = time.time(); agendar()
-    elif CFG["frota"] and eh_frota(autor, texto):
-        if ok("frota"):
+    elif CFG["comprar_desconto"] and eh_desconto(autor, texto):
+        if ok("compra"):
+            cmd = msg_compra()
+            est["compra"] = time.time()
+            if cmd:
+                log(f"Desconto na loja! Comprando: {cmd}")
+                d(1, 10); env(cmd)
+            else:
+                log("Desconto na loja, mas nenhum item foi definido no cartão 'Compra no desconto'.")
+    elif eh_invasao(autor, texto):
+        if ok("reset"):
+            m = re.search(r"pesque\s+([^\s!?.,]+)", texto.lower())
+            log(f"Invasão pirata! Pesque {m.group(1) if m else '?'} pra afugentar. Pescando...")
+            d(1, 10); env(MSG_PESCAR); est["reset"] = time.time(); agendar()
+    elif eh_frota(autor, texto):
+        if em_expedicao:
+            log("Frota aberta, mas você já está em expedição: não vou embarcar.")
+        elif CFG["frota"] and ok("frota"):
             log("Frota aberta! Embarcando...")
-            d(1.5, 4); env(MSG_EMBARCAR); est["frota"] = time.time()
+            d(1, 30); env(MSG_EMBARCAR); est["frota"] = time.time()
     elif eh_reset(autor, texto):
         if ok("reset"):
             log("Cooldown resetado! Pescando...")
-            d(1.5, 4); env(MSG_PESCAR); est["reset"] = time.time(); agendar()
+            d(1, 10); env(MSG_PESCAR); est["reset"] = time.time(); agendar()
         else:
             log("Reset ignorado: outro $pescar de reset saiu há menos de 15s.")
+
+def pendentes(est, env):
+    """Envia o que ficou agendado (venda turbinada) quando chega a hora."""
+    if est["venda_pendente"] and time.time() >= est["venda_pendente"]:
+        est["venda_pendente"] = 0
+        env(CFG["msg_vender"])
+        est["venda"] = time.time()
+    if est["pescar_apos"] and time.time() >= est["pescar_apos"]:   # $pescar depois de vender por raridade
+        est["pescar_apos"] = 0
+        env(MSG_PESCAR)
+        est["proximo_pescar"] = time.time() + intervalo_atual(est["fim_turbo"])
 
 class Bot(threading.Thread):
     def __init__(self, log):
         super().__init__(daemon=True)
-        self.log, self.parar, self.s = log, threading.Event(), None
+        self.log, self.parar, self.s, self.est = log, threading.Event(), None, None
 
     def conectar(self):
         s = socket.socket(); s.settimeout(15)
@@ -310,6 +406,7 @@ class Bot(threading.Thread):
         if r is None:
             self.log("Sem conexão com a Twitch. Tente de novo."); return
         est, buf = novo_estado(), b""
+        self.est = est
         try:
             self.s = self.conectar()
         except OSError as e:
@@ -343,6 +440,7 @@ class Bot(threading.Thread):
                         raise
                     except Exception as e:
                         self.log(f"Falha interna ao tratar a mensagem: {e!r}")
+                pendentes(est, self.env)
                 if CFG["pescar"] and time.time() >= est["proximo_pescar"]:
                     self.env(MSG_PESCAR)
                     est["proximo_pescar"] = time.time() + intervalo_atual(est["fim_turbo"])
@@ -364,118 +462,100 @@ class Bot(threading.Thread):
 
 
 # ---------- Interface ----------
-BG, PAINEL, CAMPO, BORDA, LOGBG = "#0f0f12", "#18181c", "#25252b", "#2c2c34", "#0b0b0d"
-TXT, SUB, ROXO, ROXO2, CLARO = "#efeff1", "#9a9aa8", "#9146ff", "#772ce8", "#bf94ff"
-VERDE, VERMELHO, DESAB = "#3ddc84", "#ff6b6b", "#5d5d68"
+BG, PAINEL, CAMPO, BORDA, LOGBG = "#0e1116", "#151a22", "#1e2530", "#283140", "#090c10"
+TXT, SUB = "#e8ebf0", "#8c96a6"
+ACENTO, ACENTO2, OURO, TXT_ACENTO = "#ff9f1c", "#e08600", "#ffd166", "#1b1305"   # cores do ícone
+VERDE, VERMELHO, DESAB = "#3ddc84", "#ff6b6b", "#566070"
 FONTE, MONO = "Segoe UI", "Consolas"
-LARGURA_LARGA, LARGURA_SUB = 820, 640   # abaixo disso o layout empilha / esconde o subtítulo
+LARGURA_LARGA, LARGURA_SUB, LARGURA_PILL = 820, 640, 560   # abaixo disso: empilha / esconde subtítulo / esconde o estado
 
 ICONE_64 = (
-    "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"
-    "dtC5ff5/AWaZ1VD6taMzAAAAAElFTkSuQmCC"
+    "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"
 )
 ICONE_32 = (
-    "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAH6klEQVR42pWXa4xdVRXHf3vvc+773nl1ZgotmLY0tBApCIoI"
-    "oTxiCEKimA4SAwkQgRg/oCF8McaYJiYaNCQmhoD6CYg4/YDGD9ikBvkgELUVCimvlmfptJ3nnbnvc/Zaftj3ztzpTKHeZOfe"
-    "u07O+f/X+v/3WvsYgMkJdXfuM/6xu6eK2zaPPoSau7zoTi9SVMWgoKqo0l3hN8uxvm8J3333qMHWwb6lqs9V03effPSZy+s9"
-    "TNP78eyPOl8pZOPfRY7LkhSS1CMiawA4E3AVoXWuiQIGZzM4E5MkncO1dP6BR/543r8mJyadAZh8pHNlHLuXrLHFeqvjjWIU"
-    "bH/G/zdwf5VCVURUNBdVXOqTeqfT3v3wvsGDZv8jWpwn/U8+jnbUmu3UGBt9Zom7pPgswDOk6icq4tNsVI5andrbSbZ9VTRL"
-    "8mAxjncsNdveGhOp6LqAn1+F9YHX3mOiRqvq85nBHdKUByP13NMBNYoROfdMlx9O0PncvNK7Zkwnaav33BOp+J0dwYhgAp6C"
-    "nFumoIgHrCKyHtmz7hgraRsV2Rmpmpyo7zI+S6ayTmmBNFGijNJuQJQF8eciWY+MokrOigSXiuiqpdItrYCoLi9VxViozafs"
-    "vMmwZ2+R4oinuSQY27snrNXPZN241VWgK8ByRrwnuAgszqRsv85ww70lRi6I2POzCoObhNq8BClQMH2NaV1CIWZ7zMSHkqqu"
-    "BfYpNKpCq+5R47noa4ZvPFzBOoN4GBiL+M7eATZ/ETBCY8lTr3q8VzBrQVeSBPOHB+oqErSM87B4GqI4SALQXBIKQ8rWL0ds"
-    "vSrD+DZHcdBBN9GQKRgTQnMnUqbeTXjn5RbvvdqhXYdcyQZ/rGPuSEQxwFK1zRW7LcdettRnDMYZOq2UXbfFXPXNPOWRABrY"
-    "E/QO+CGusHBCeOOFhN3fy3PpDXkWTgoHfr/AGwfa5AoueEhWm9OqKIqStgzTx+tcf1+WZj0lTVJueTjHjfeXKI84xAf9a3PK"
-    "iXcEn65kTbcCh/7S4uLdMQBvvnIST4M9Pxnm5gcLNGpJAO4zpYiGCqhAvpjhvVfnufUHhstvd7iMsuPaPD4F68JShfKGoPvi"
-    "KcFYQ3mDwcWwMCVglI3bIw5Mvssbr5yg3Ui598dXc/13Bzj9YZtDf03Il22Qt0sm7AIftlZSz3Dwb3PceH+Fa/aUUAHn+jIF"
-    "Ok2luagUBg1RBqY/FAAWpjylkaBLHDteev4o7x+ZJZt3qMLVdxTBJYjvq4IqkfTKghC5HDMftbHWkC1EoWmYFY2Ngfp8ILBx"
-    "uyVbhOqpYFafQpy1YGD3HdsYHM0xuqnE0FgBVchXLCZK8GkGZaUpRaEcPU08X/r6KFMfLNJqeLZcOoR4xTqD6bp96HyLdUr1"
-    "lNKuK6WRwDBfNpw+GsiIh13Xbep2SyGKLe8frlKbTxkcDmTpN6Go0mkJlXE4b3vEM3uPMvnLY6SJxzqDT3W5/foEmotKFMPw"
-    "ZsvAeCCw4QuOxekgh3XgEyHtBPCFmSZ//s0n5HJ5fCqrmpLtGaKxlHLxtVle/NPHzB8t05ga5rc/fJ3pT2u4yGC6RqjNC5kC"
-    "FIYgynQbpECmYBjdYnn52SbiwcWWKGN5/805HrvvvzROlslkY7yXVc3IPL5nVlXBi+fim1scemGRvB3HRYa52Tl8doav3jHE"
-    "NbdtYvzCMv2f5QbU55Xjr8N5lyjHjy3wj8lPeOX5BXKMUSqVSFNZM6DMr789oyJg45SOLCHNInEUmDpnabU6zM5OYws1Nu3I"
-    "sHVXmfO3lRi7sMCWS4aXPdKqJ/z7wAmmj9c48s8qx48kaKvM0PAIzjrSdO3ERRXz2LdmFFW8hNJYu7JPpbsNrDV02gm1Wp1m"
-    "s4bQodVpsOfRC7n1vm2IFx7//iFe29+gUCiRyxYoFgpY5/Cp73bA/hHN8k6ItHvyRYPOvcbkfWibxireK8ZYKpUKpWKlm4Hn"
-    "+V99zNB4ho+O1Dnyd8PWLdu7w0zwXkg6KT4N5jV25SwgQjeumF/cflqXSwKknTDBckULKM0l6e4CMEbJliwqSqumJB3PQv0k"
-    "cZRhbHwMnwqNqkc1HE5cbMgWDeKVejWcanrxXMngE4hEpGWwOdUAVBl1jG+NwmiW4PSpowkqysaLYpJ2KKOL4dN3EkbiC9i4"
-    "NabdDFvQxfDxm22yBcvYlohOUzEGjIOPDrcoDjk2XBCRtACrHfPzW04eilz28iRtqffY4c2O5qKwNONRVQoDlvxAaLH1qmdp"
-    "NsTLw45syYRJOuepzXtUoDLqyBZC41o4ndJYDN4a3BgRZw3GwtxUIkktNimt1yIv8nTsMlekvi7GWE5/kIRmEgXN6lXP0lwA"
-    "xYCLQNWwNOupTnfHq+3FoTqdol4RBdsXn59Klo9lxormMkWrvvm0zWOeararb2ddxXnvU+vA2KCV+ADam4bGsBK3GuKRWRU3"
-    "NpB3UZjTvhd3IWYjTTOu7JqdxbfzmYGnDMDeG09caUz2JWNcsZUselVj6L6aIZ/zXvCZ11b+h3knGtuS85LWxTd3P3Fs50E7"
-    "MTHpfvri+QebycJNPk0OZ2zFObJWxdCbE6JnOS3Leuc9XXPoUDE4zdjYlF3q08OtZP6mJ47tPDhB9+V0YkLdvn3G333Z/uKW"
-    "yq6HRPUuEb9T1BdV1Zw1Uzkz03VfZFTV1S32LRV9bql29MlnTt1Sn2DS7eNO/z+u/lwz/Xk/YAAAAABJRU5ErkJggg=="
+    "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"
 )
 
 def escolher_fontes(root):
@@ -487,8 +567,8 @@ def escolher_fontes(root):
 class Botao(tk.Canvas):
     """Botão arredondado com hover. Aceita config(text=, state=, estilo=, command=)."""
     ESTILOS = {   # normal, hover, texto
-        "primario": (ROXO, ROXO2, "#ffffff"),
-        "neutro": ("#2d2d35", "#3a3a45", TXT),
+        "primario": (ACENTO, ACENTO2, TXT_ACENTO),
+        "neutro": ("#252d3a", "#313b4c", TXT),
     }
 
     def __init__(self, pai, texto, comando, estilo="neutro", altura=38, largura=10, fundo=PAINEL, tam=10):
@@ -544,7 +624,7 @@ class Botao(tk.Canvas):
         w, h = self.winfo_width(), self.winfo_height()
         if w < 4 or h < 4: return
         normal, hover, fg = self.ESTILOS.get(self.estilo, self.ESTILOS["neutro"])
-        if self.estado == "disabled": cor, fg = "#202026", DESAB
+        if self.estado == "disabled": cor, fg = "#1a2029", DESAB
         elif self.premido or self.passou: cor = hover
         else: cor = normal
         self._rr(1, 1, w - 1, h - 1, 10, fill=cor, outline=cor)
@@ -566,7 +646,7 @@ class Chave(tk.Canvas):
         try:
             self.delete("all")
             on = bool(self.var.get())
-            cor = ROXO if on else "#3a3a44"
+            cor = ACENTO if on else "#334055"
             self.create_oval(1, 1, 23, 23, fill=cor, outline=cor)
             self.create_oval(19, 1, 41, 23, fill=cor, outline=cor)
             self.create_rectangle(12, 1, 30, 23, fill=cor, outline=cor)
@@ -619,7 +699,7 @@ class App(tk.Tk):
         FONTE, MONO = escolher_fontes(self)
         self.title("fisher's friend by ultrax"); self.geometry("1020x720"); self.minsize(360, 480)
         self.q, self.bot, self.v, self.login_t, self.dlg = queue.Queue(), None, {}, None, None
-        self.largo, self.sub_vis = True, True
+        self.largo, self.sub_vis, self.pill_vis = True, True, True
         self.ico64, self.ico32 = tk.PhotoImage(data=ICONE_64), tk.PhotoImage(data=ICONE_32)
         try: self.iconphoto(True, self.ico64)
         except tk.TclError: pass
@@ -636,25 +716,25 @@ class App(tk.Tk):
         st.configure(".", background=BG, foreground=TXT, fieldbackground=CAMPO, font=(FONTE, 10),
                      bordercolor=BORDA, troughcolor=BG)
         borda = dict(bordercolor=BORDA, lightcolor=BORDA, darkcolor=BORDA)
-        foco = dict(bordercolor=[("focus", ROXO)], lightcolor=[("focus", ROXO)], darkcolor=[("focus", ROXO)])
+        foco = dict(bordercolor=[("focus", ACENTO)], lightcolor=[("focus", ACENTO)], darkcolor=[("focus", ACENTO)])
         st.configure("TEntry", fieldbackground=CAMPO, foreground=TXT, insertcolor=TXT, padding=(8, 6), **borda)
         st.map("TEntry", fieldbackground=[("disabled", PAINEL)], foreground=[("disabled", DESAB)], **foco)
         st.configure("TCombobox", fieldbackground=CAMPO, background=CAMPO, foreground=TXT,
                      arrowcolor=SUB, padding=(8, 6), **borda)
         st.map("TCombobox", fieldbackground=[("readonly", CAMPO), ("disabled", PAINEL)],
                foreground=[("readonly", TXT), ("disabled", DESAB)],
-               background=[("active", "#2f2f37"), ("disabled", PAINEL)],
+               background=[("active", "#283140"), ("disabled", PAINEL)],
                arrowcolor=[("disabled", DESAB)],
                selectbackground=[("readonly", CAMPO)], selectforeground=[("readonly", TXT)], **foco)
         self.option_add("*TCombobox*Listbox.background", CAMPO)
         self.option_add("*TCombobox*Listbox.foreground", TXT)
-        self.option_add("*TCombobox*Listbox.selectBackground", ROXO)
-        self.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+        self.option_add("*TCombobox*Listbox.selectBackground", ACENTO)
+        self.option_add("*TCombobox*Listbox.selectForeground", TXT_ACENTO)
         self.bind_class("TCombobox", "<MouseWheel>", lambda e: None)   # evita trocar a vara rolando a página
         for nome, trilho in (("Vertical.TScrollbar", BG), ("Log.Vertical.TScrollbar", LOGBG)):
-            st.configure(nome, background="#34343d", troughcolor=trilho, bordercolor=trilho,
-                         lightcolor="#34343d", darkcolor="#34343d", arrowcolor=SUB, relief="flat")
-            st.map(nome, background=[("active", "#4a4a55"), ("pressed", "#4a4a55")])
+            st.configure(nome, background="#2f3846", troughcolor=trilho, bordercolor=trilho,
+                         lightcolor="#2f3846", darkcolor="#2f3846", arrowcolor=SUB, relief="flat")
+            st.map(nome, background=[("active", "#445064"), ("pressed", "#445064")])
             try:   # barra fina, sem setinhas
                 st.layout(nome, [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
                     ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})])
@@ -667,11 +747,11 @@ class App(tk.Tk):
         return self.v[chave]
 
     # ----- peças -----
-    def card(self, pai, titulo):
+    def card(self, pai, titulo, pady=(0, 10)):
         f = tk.Frame(pai, bg=PAINEL, highlightthickness=1, highlightbackground=BORDA, highlightcolor=BORDA)
-        f.pack(fill="x", pady=(0, 10))
-        tk.Label(f, text=titulo.upper(), bg=PAINEL, fg=SUB, font=(FONTE, 8, "bold")).pack(anchor="w", padx=14, pady=(12, 6))
-        c = tk.Frame(f, bg=PAINEL); c.pack(fill="x", padx=14, pady=(0, 14))
+        f.pack(fill="x", pady=pady)
+        tk.Label(f, text=titulo.upper(), bg=PAINEL, fg=SUB, font=(FONTE, 8, "bold")).pack(anchor="w", padx=12, pady=(10, 5))
+        c = tk.Frame(f, bg=PAINEL); c.pack(fill="x", padx=12, pady=(0, 12))
         return c
 
     def linha_chave(self, pai, texto, var, pady=4):
@@ -683,7 +763,7 @@ class App(tk.Tk):
         return f
 
     def montar(self):
-        # Cabeçalho
+        # Cabeçalho: marca, estado da conexão e o botão principal (sempre visível, sem rolar)
         topo = tk.Frame(self, bg=PAINEL); topo.pack(fill="x")
         tk.Label(topo, image=self.ico32, bg=PAINEL).pack(side="left", padx=(14, 10), pady=10)
         tit = tk.Frame(topo, bg=PAINEL); tit.pack(side="left")
@@ -691,11 +771,13 @@ class App(tk.Tk):
         self.lbl_sub = tk.Label(tit, text="o seu amigo auxiliar de pesca  ·  by ultrax", bg=PAINEL, fg=SUB,
                                 font=(FONTE, 9))
         self.lbl_sub.pack(anchor="w")
-        pill = tk.Frame(topo, bg=CAMPO); pill.pack(side="right", padx=14)
-        self.dot = tk.Label(pill, text="●", bg=CAMPO, fg=SUB, font=(FONTE, 10)); self.dot.pack(side="left", padx=(10, 4), pady=5)
-        self.status = tk.Label(pill, text="Desconectado", bg=CAMPO, fg=TXT, font=(FONTE, 9, "bold"))
+        self.btn_run = Botao(topo, "▶  Conectar", self.conectar, "primario", altura=34, largura=134, fundo=PAINEL)
+        self.btn_run.pack(side="right", padx=(10, 14))
+        self.pill = tk.Frame(topo, bg=CAMPO); self.pill.pack(side="right")
+        self.dot = tk.Label(self.pill, text="●", bg=CAMPO, fg=SUB, font=(FONTE, 10)); self.dot.pack(side="left", padx=(10, 4), pady=5)
+        self.status = tk.Label(self.pill, text="Desconectado", bg=CAMPO, fg=TXT, font=(FONTE, 9, "bold"))
         self.status.pack(side="left", padx=(0, 12))
-        tk.Frame(self, bg=ROXO, height=2).pack(fill="x")
+        tk.Frame(self, bg=ACENTO, height=2).pack(fill="x")
 
         # Corpo rolável (duas colunas em janela larga, empilhado em janela pequena)
         self.rol = Rolavel(self, BG); self.rol.pack(fill="both", expand=True)
@@ -703,47 +785,65 @@ class App(tk.Tk):
         self.esq, self.dir = tk.Frame(self.corpo, bg=BG), tk.Frame(self.corpo, bg=BG)
         esq, dir_ = self.esq, self.dir
 
-        # Conta
-        c = self.card(esq, "Conta da Twitch")
+        # Conexão: conta + canal + bot
+        c = self.card(esq, "Conexão")
         self.lbl_conta = tk.Label(c, text="", bg=PAINEL, fg=SUB, font=(FONTE, 10), anchor="w", justify="left")
         self.lbl_conta.pack(fill="x")
-        self.btn_conta = Botao(c, "Entrar com a Twitch", self.conta_click, "primario")
-        self.btn_conta.pack(fill="x", pady=(10, 0))
-
-        # Canal
-        c = self.card(esq, "Canal")
+        self.btn_conta = Botao(c, "Entrar com a Twitch", self.conta_click, "primario", altura=34)
+        self.btn_conta.pack(fill="x", pady=(8, 0))
+        r = tk.Frame(c, bg=PAINEL); r.pack(fill="x", pady=(12, 0)); r.columnconfigure((0, 1), weight=1, uniform="cb")
         self.campos = []
         for i, (rot, ch) in enumerate((("Canal", "canal"), ("Bot do canal", "bot"))):
-            tk.Label(c, text=rot, bg=PAINEL, fg=SUB, font=(FONTE, 9), anchor="w").pack(fill="x", pady=(0 if i == 0 else 8, 3))
-            e = ttk.Entry(c, textvariable=self.var(ch)); e.pack(fill="x")
+            f = tk.Frame(r, bg=PAINEL); f.grid(row=0, column=i, sticky="ew", padx=(0, 6) if i == 0 else (6, 0))
+            tk.Label(f, text=rot, bg=PAINEL, fg=SUB, font=(FONTE, 9), anchor="w").pack(fill="x", pady=(0, 3))
+            e = ttk.Entry(f, textvariable=self.var(ch)); e.pack(fill="x")
             self.campos.append(e)
 
         # Vara
         c = self.card(esq, "Vara")
         self.cb = ttk.Combobox(c, textvariable=self.var("vara"), values=list(VARAS), state="readonly")
         self.cb.pack(fill="x")
-        self.linha_chave(c, "Tempo personalizado", self.var("personalizado", tk.BooleanVar), pady=(10, 4))
-        g = tk.Frame(c, bg=PAINEL); g.pack(fill="x")
-        self.ent_seg = ttk.Entry(g, textvariable=self.var("segundos"), width=8, justify="center")
-        self.ent_seg.pack(side="right")
-        tk.Label(g, text="Segundos", bg=PAINEL, fg=SUB, font=(FONTE, 9)).pack(side="left")
-        self.lbl_cd = tk.Label(c, text="", bg=PAINEL, fg=SUB, font=(FONTE, 9), anchor="w", justify="left")
-        self.lbl_cd.pack(fill="x", pady=(10, 0))
+        g = tk.Frame(c, bg=PAINEL); g.pack(fill="x", pady=(8, 0))
+        Chave(g, self.var("personalizado", tk.BooleanVar)).pack(side="right")
+        self.ent_seg = ttk.Entry(g, textvariable=self.var("segundos"), width=6, justify="center")
+        self.ent_seg.pack(side="right", padx=(0, 8))
+        tk.Label(g, text="Tempo personalizado (s)", bg=PAINEL, fg=TXT, font=(FONTE, 9)).pack(side="left")
+        self.lbl_cd = tk.Label(c, text="", bg=PAINEL, fg=SUB, font=(FONTE, 8), anchor="w", justify="left")
+        self.lbl_cd.pack(fill="x", pady=(6, 0))
 
-        # Funções
+        # Funções (duas colunas)
         c = self.card(esq, "Funções")
-        for k, (txt, _) in FUNCOES.items():
-            self.linha_chave(c, txt, self.var(k, tk.BooleanVar))
-        tk.Label(c, text="Maré turbo e reset de cooldown ficam sempre ativos.", bg=PAINEL, fg=SUB,
-                 font=(FONTE, 8), anchor="w", justify="left").pack(fill="x", pady=(8, 0))
+        g = tk.Frame(c, bg=PAINEL); g.pack(fill="x"); g.columnconfigure((0, 1), weight=1, uniform="fn")
+        for i, (k, (txt, _)) in enumerate(FUNCOES.items()):
+            cel = tk.Frame(g, bg=PAINEL)
+            cel.grid(row=i // 2, column=i % 2, sticky="ew", pady=4, padx=(0, 8) if i % 2 == 0 else (8, 0))
+            ch = Chave(cel, self.var(k, tk.BooleanVar)); ch.pack(side="left")
+            lab = tk.Label(cel, text=txt, bg=PAINEL, fg=TXT, font=(FONTE, 9), anchor="w", cursor="hand2")
+            lab.pack(side="left", padx=(8, 0))
+            lab.bind("<Button-1>", lambda e, ch=ch: ch.alternar())
+        tk.Label(c, text="Maré turbo e resets de cooldown ficam sempre ativos.", bg=PAINEL, fg=SUB,
+                 font=(FONTE, 8), anchor="w", justify="left").pack(fill="x", pady=(6, 0))
 
-        # Botões
-        b = tk.Frame(esq, bg=BG); b.pack(fill="x"); b.columnconfigure((0, 1), weight=1, uniform="b")
-        self.btn_con = Botao(b, "▶  Conectar", self.conectar, "primario", fundo=BG)
-        self.btn_con.grid(row=0, column=0, sticky="ew", padx=(0, 5))
-        self.btn_des = Botao(b, "■  Desconectar", self.desconectar, "neutro", fundo=BG)
-        self.btn_des.grid(row=0, column=1, sticky="ew", padx=(5, 0))
-        self.btn_des.config(state="disabled")
+        # Compra no desconto
+        c = self.card(esq, "Compra no desconto da loja", pady=(0, 0))
+        self.linha_chave(c, "Comprar quando houver desconto", self.var("comprar_desconto", tk.BooleanVar), pady=(0, 6))
+        tk.Label(c, text="Item (nome ou id) e quantidade", bg=PAINEL, fg=SUB, font=(FONTE, 9), anchor="w").pack(fill="x", pady=(0, 3))
+        g = tk.Frame(c, bg=PAINEL); g.pack(fill="x")
+        Botao(g, "+", lambda: self.ajustar_qtd(1), "neutro", altura=30, largura=32, fundo=PAINEL, tam=11).pack(side="right")
+        ttk.Entry(g, textvariable=self.var("qtd_compra"), width=4, justify="center").pack(side="right", padx=5)
+        Botao(g, "−", lambda: self.ajustar_qtd(-1), "neutro", altura=30, largura=32, fundo=PAINEL, tam=11).pack(side="right")
+        ttk.Entry(g, textvariable=self.var("item_compra")).pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        # Status ao vivo
+        c = self.card(dir_, "Agora")
+        self.grade = tk.Frame(c, bg=PAINEL); self.grade.pack(fill="x")
+        self.tiles, self.cols = {}, 0
+        for k, rot in (("pescar", "Próximo $pescar"), ("turbo", "Maré turbo"),
+                       ("exped", "Expedição"), ("venda", "Venda agendada")):
+            f = tk.Frame(self.grade, bg=CAMPO)
+            tk.Label(f, text=rot.upper(), bg=CAMPO, fg=SUB, font=(FONTE, 7, "bold")).pack(anchor="w", padx=10, pady=(8, 0))
+            v = tk.Label(f, text="—", bg=CAMPO, fg=SUB, font=(FONTE, 14, "bold")); v.pack(anchor="w", padx=10, pady=(0, 8))
+            self.tiles[k] = (f, v)
 
         # Log
         top = tk.Frame(dir_, bg=BG); top.pack(fill="x", pady=(0, 8))
@@ -754,14 +854,15 @@ class App(tk.Tk):
         Chave(sw, self.var("debug", tk.BooleanVar), fundo=BG).pack(side="left")
         caixa = tk.Frame(dir_, bg=LOGBG, highlightthickness=1, highlightbackground=BORDA, highlightcolor=BORDA)
         caixa.pack(fill="both", expand=True)
-        self.log_w = tk.Text(caixa, bg=LOGBG, fg=TXT, relief="flat", wrap="word", font=(MONO, 10), height=14,
+        self.log_w = tk.Text(caixa, bg=LOGBG, fg=TXT, relief="flat", wrap="word", font=(MONO, 10), height=12,
                              padx=12, pady=10, insertbackground=TXT, highlightthickness=0, borderwidth=0)
         sb = ttk.Scrollbar(caixa, style="Log.Vertical.TScrollbar", command=self.log_w.yview)
         self.log_w.config(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y"); self.log_w.pack(fill="both", expand=True)
-        for tag, cor in (("env", VERDE), ("chat", "#7a7a85"), ("erro", VERMELHO), ("info", CLARO)):
+        for tag, cor in (("env", VERDE), ("chat", "#6f7a8a"), ("erro", VERMELHO), ("info", OURO)):
             self.log_w.tag_config(tag, foreground=cor)
 
+        self.regrade(4)
         self.arranjar()
 
     # ----- responsividade -----
@@ -771,7 +872,7 @@ class App(tk.Tk):
         for i in range(2):
             c.columnconfigure(i, weight=0, minsize=0); c.rowconfigure(i, weight=0, minsize=0)
         if self.largo:   # lado a lado
-            c.columnconfigure(0, weight=0, minsize=340); c.columnconfigure(1, weight=1); c.rowconfigure(0, weight=1)
+            c.columnconfigure(0, weight=0, minsize=360); c.columnconfigure(1, weight=1); c.rowconfigure(0, weight=1)
             self.esq.grid(row=0, column=0, sticky="nsew", padx=(14, 7), pady=14)
             self.dir.grid(row=0, column=1, sticky="nsew", padx=(7, 14), pady=14)
         else:            # empilhado (janela pequena)
@@ -780,16 +881,36 @@ class App(tk.Tk):
             self.dir.grid(row=1, column=0, sticky="nsew", padx=14, pady=(7, 14))
         self.rol.ajustar()
 
+    def regrade(self, cols):
+        """Distribui os quadrinhos de status: 4 em linha em janela larga, 2x2 nas demais."""
+        if cols == self.cols: return
+        self.cols = cols
+        for f, _ in self.tiles.values(): f.grid_forget()
+        for i in range(4): self.grade.columnconfigure(i, weight=1 if i < cols else 0, uniform="t" if i < cols else "")
+        for n, (f, _) in enumerate(self.tiles.values()):
+            f.grid(row=n // cols, column=n % cols, sticky="ew", padx=3, pady=3)
+
     def ao_redimensionar(self, e):
         if e.widget is not self: return
         largo = e.width >= LARGURA_LARGA
         if largo != self.largo:
             self.largo = largo; self.arranjar()
+        self.regrade(4 if e.width >= 980 else 2)
         sub = e.width >= LARGURA_SUB
         if sub != self.sub_vis:
             self.sub_vis = sub
             if sub: self.lbl_sub.pack(anchor="w")
             else: self.lbl_sub.pack_forget()
+        pill = e.width >= LARGURA_PILL
+        if pill != self.pill_vis:
+            self.pill_vis = pill
+            if pill: self.pill.pack(side="right")   # empacotado depois do botão: fica à esquerda dele
+            else: self.pill.pack_forget()
+
+    def ajustar_qtd(self, delta):
+        try: n = int(str(self.v["qtd_compra"].get()).strip())
+        except ValueError: n = 1
+        self.v["qtd_compra"].set(str(max(1, min(999, n + delta))))
 
     def sync(self):
         for k, var in self.v.items():
@@ -844,14 +965,14 @@ class App(tk.Tk):
         d.resizable(False, False); d.transient(self)
         try: d.iconphoto(False, self.ico64)
         except tk.TclError: pass
-        tk.Frame(d, bg=ROXO, height=3).pack(fill="x")
+        tk.Frame(d, bg=ACENTO, height=3).pack(fill="x")
         corpo = tk.Frame(d, bg=PAINEL); corpo.pack(padx=28, pady=22)
         tk.Label(corpo, text="Autorize no navegador", bg=PAINEL, fg=TXT, font=(FONTE, 14, "bold")).pack()
         tk.Label(corpo, text="Abrimos a página da Twitch. Entre na sua conta e clique em Ativar.\n"
                              "Se ela pedir um código, digite este:", bg=PAINEL, fg=SUB, font=(FONTE, 10),
                  justify="center", wraplength=340).pack(pady=(6, 0))
         caixa = tk.Frame(corpo, bg=CAMPO, highlightthickness=1, highlightbackground=BORDA); caixa.pack(pady=14)
-        tk.Label(caixa, text=codigo, bg=CAMPO, fg=CLARO, font=(MONO, 26, "bold"), padx=24, pady=8).pack()
+        tk.Label(caixa, text=codigo, bg=CAMPO, fg=OURO, font=(MONO, 26, "bold"), padx=24, pady=8).pack()
         tk.Label(corpo, text="Aguardando autorização...", bg=PAINEL, fg=SUB, font=(FONTE, 9)).pack()
         b = tk.Frame(corpo, bg=PAINEL); b.pack(fill="x", pady=(16, 0)); b.columnconfigure((0, 1), weight=1, uniform="d")
         bc = Botao(b, "Copiar código", None, "neutro")
@@ -905,12 +1026,34 @@ class App(tk.Tk):
         self.btn_conta.config(text="Sair da conta" if logado else "Entrar com a Twitch",
                               estilo="neutro" if logado else "primario",
                               state="disabled" if vivo else "normal")
-        self.btn_con.config(state="disabled" if (vivo or not logado) else "normal")
-        self.btn_des.config(state="normal" if vivo else "disabled")
+        if vivo: self.btn_run.config(text="■  Desconectar", estilo="neutro", command=self.desconectar, state="normal")
+        else: self.btn_run.config(text="▶  Conectar", estilo="primario", command=self.conectar,
+                                  state="normal" if logado else "disabled")
         for e in self.campos: e.config(state="disabled" if vivo else "normal")
         self.dot.config(fg=VERDE if vivo else SUB)
         self.status.config(text="Conectado" if vivo else "Desconectado")
+        self.atualizar_status(vivo)
         self.after(150, self.drenar)
+
+    def atualizar_status(self, vivo):
+        """Quadrinhos 'Agora': contagem regressiva do próximo $pescar, turbo, expedição e venda agendada."""
+        est = getattr(self.bot, "est", None) if vivo else None
+        agora = time.time()
+        fmt = lambda seg: f"{int(max(0, seg)) // 60}:{int(max(0, seg)) % 60:02d}"
+        valores = {k: ("—", SUB) for k in self.tiles}
+        if est:
+            if not CFG["pescar"]:
+                valores["pescar"] = ("desligado", SUB)
+            else:
+                r = est["proximo_pescar"] - agora
+                valores["pescar"] = ("agora" if r <= 0 else fmt(r), OURO if r <= 10 else TXT)
+            if est["fim_turbo"] > agora: valores["turbo"] = (fmt(est["fim_turbo"] - agora), ACENTO)
+            if est["expedicao_ate"] > agora: valores["exped"] = (fmt(est["expedicao_ate"] - agora), ACENTO)
+            if est["venda_pendente"] > agora: valores["venda"] = ("em " + fmt(est["venda_pendente"] - agora), ACENTO)
+        for k, (txt, cor) in valores.items():
+            lab = self.tiles[k][1]
+            if lab.cget("text") != txt or str(lab.cget("fg")) != cor:
+                lab.config(text=txt, fg=cor)
 
     def conectar(self):
         self.sync()
