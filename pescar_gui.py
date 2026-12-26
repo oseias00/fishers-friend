@@ -27,7 +27,9 @@ CD = {"frota": 120, "reset": 15, "turbo": 60, "venda": 120, "mochila": 60,
       "torneio": 120, "aceite": 30, "duelo": 15, "compra": 600}
 PALAVRAS_DESCONTO = ["desconto na loja pelos"]
 PALAVRAS_INVASAO = ["invasão pirata", "pesque", "afugentar"]   # "Invasão Pirata! Pesque Raro pra afugentar..."
-PALAVRAS_QTD_INVALIDA = ["quantidade inválida", "quantidade invalida"]
+# respostas do bot a um $vender sem nada daquela raridade
+PALAVRAS_VENDA_VAZIA = ["quantidade inválida", "quantidade invalida",
+                        "nenhum peixe pra vender", "nenhum peixe para vender"]
 # Ordem em que a mochila cheia vende. Se uma etapa responder "quantidade inválida", passa pra próxima.
 # Depois de comum > incomum > raro, tenta comum e incomum de novo; o último recurso é "todos".
 ETAPAS_VENDA = ["comum", "incomum", "raro", "comum", "incomum", "todos"]
@@ -170,7 +172,7 @@ def eh_invasao(a, x): return do_bot(a) and tudo(x.lower(), PALAVRAS_INVASAO)
 
 def eh_qtd_invalida(a, x):
     t = x.lower()
-    return do_bot(a) and algum(t, PALAVRAS_QTD_INVALIDA) and menciona_voce(t)
+    return do_bot(a) and algum(t, PALAVRAS_VENDA_VAZIA) and menciona_voce(t)
 
 def menciona_voce(t):
     return re.search(rf"(?<![a-z0-9_]){re.escape(CFG['nick'].lower())}(?![a-z0-9_])", t) is not None
@@ -303,7 +305,7 @@ def tratar(est, autor, texto, env, esperar, log):
                     log(f"Nada '{ETAPAS_VENDA[nivel - 1]}' pra vender. Tentando '{ETAPAS_VENDA[nivel]}'...")
                 d(1, 2.5); vender_nivel(est, env, nivel)
             else:
-                log("Mochila cheia e não consegui vender nada, nem com '$vender todos'. Confira o inventário.")
+                log("Mochila cheia e nada pôde ser vendido, nem com '$vender todos'. Confira se os peixes não estão protegidos no site.")
                 est["venda_t"] = est["pescar_apos"] = 0
                 est["mochila"] = time.time() + 540   # espera ~10 min antes de tentar de novo
     elif CFG["mochila"] and eh_mochila(autor, texto):
